@@ -1,0 +1,15 @@
+# Build and verification artifacts (kept locally, not committed)
+*.dll
+*.exe
+*.obj
+*.pdb
+*.lib
+*.o
+*.log
+*.patch
+NG2BWHITE-0.35-projectile-hitstun/build/
+backup_before_stick_probe/
+# Historical config snapshots and temporary generated test snippet
+config_v*.ini
+config-with-hitstun.ini
+v11_tests_snippet.txt
