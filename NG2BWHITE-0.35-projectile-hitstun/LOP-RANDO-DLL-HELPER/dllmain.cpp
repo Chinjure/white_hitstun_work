@@ -134,7 +134,11 @@ void LoadConfig() {
      storyHPCC = ini.GetBoolValue(L"GAMEPLAY", L"storyHPCC", true);
      projectileHitstunEnabled = ini.GetBoolValue(L"GAMEPLAY", L"projectileHitstun", true);
      projectileHitstunGraceMs = static_cast<int>(ini.GetLongValue(L"GAMEPLAY", L"hitstunNativeWaitMs", 50));
-     projectileHitstunReactionAnim = static_cast<int>(ini.GetLongValue(L"GAMEPLAY", L"hitstunReactionAnim", 0x0AEF));
+     // Light stagger reaction. 0x0AEF (the old default) is a launch/knockback
+     // reaction; normal non-charging explosive-shuriken hits use the light
+     // flinch family (0x0AB8/0x0ABA/0x0ABB). 0x0ABA is the value seen on the
+     // clean non-charging stick hits in the v11 live log.
+     projectileHitstunReactionAnim = static_cast<int>(ini.GetLongValue(L"GAMEPLAY", L"hitstunReactionAnim", 0x0ABA));
      projectileHitstunRouteMask = static_cast<int>(ini.GetLongValue(L"GAMEPLAY", L"hitstunDamageRoutes", 0));
      projectileHitstunForceMissedReaction = ini.GetBoolValue(L"GAMEPLAY", L"hitstunForceMissedReaction", false);
      projectileHitstunCancelCharge = ini.GetBoolValue(L"GAMEPLAY", L"hitstunCancelCharge", true);
@@ -661,7 +665,6 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD dwReason, LPVOID lpReserved) {
 
     return true;
 }
-
 
 
 

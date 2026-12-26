@@ -231,6 +231,10 @@ int main() {
     PollProjectileHitstun((uintptr_t)base);
 
     // ---- v11: interrupt at the stick, not at the delayed route-3 explosion ----
+    // v12 keeps this interrupt but uses the light stagger reaction seen after
+    // normal non-charging explosive-shuriken sticks instead of the launch
+    // reaction 0x0AEF.
+    projectileHitstunReactionAnim = 0x0ABA;
     // The live log showed the stick as two native events in the same impact:
     // the EFF_EX_SYURI_HIT effect and the immediate route-1 player hit-check
     // (whose attacker slot is the same as the effect owner). The later
@@ -295,7 +299,7 @@ int main() {
           "matching stick pair resets charge timer and stage immediately");
     Check(hitstunSuppressChargeInput == 1,
           "matching stick pair masks Y while the charge is being interrupted");
-    Check(Pending(obj) == 0xAEF,
+    Check(Pending(obj) == 0x0ABA,
           "matching stick pair queues the native hit-reaction pose");
     userInput = 0;
     PollProjectileHitstun((uintptr_t)base);
@@ -335,7 +339,7 @@ int main() {
     ShurikenHitEffect(0x1230);
     PollProjectileHitstun((uintptr_t)base);
     Check(*(uint16_t*)(chargeRecord) == 0 && *(float*)(chargeRecord + 0x14) == 0.0f &&
-          hitstunSuppressChargeInput == 1 && Pending(obj) == 0xAEF,
+          hitstunSuppressChargeInput == 1 && Pending(obj) == 0x0ABA,
           "matching effect after its hit-check cancels and queues the reaction");
     userInput = 0;
     PollProjectileHitstun((uintptr_t)base);
@@ -353,7 +357,7 @@ int main() {
     Damage((uintptr_t)base, 0x15C3F72, 0xFC2A81);
     hitstunAttackerSlot = 0x4560;
     PollProjectileHitstun((uintptr_t)base);
-    Check(hitstunSuppressChargeInput == 1 && Pending(obj) == 0xAEF,
+    Check(hitstunSuppressChargeInput == 1 && Pending(obj) == 0x0ABA,
           "stick with an already-cleared charge timer still cancels using recent charge evidence");
     userInput = 0;
     PollProjectileHitstun((uintptr_t)base);
@@ -370,7 +374,7 @@ int main() {
     Damage((uintptr_t)base, 0x15C3F72, 0xFC2A81);
     hitstunAttackerSlot = 0x7770;
     PollProjectileHitstun((uintptr_t)base);
-    Check(hitstunSuppressChargeInput == 1 && Pending(obj) == 0xAEF,
+    Check(hitstunSuppressChargeInput == 1 && Pending(obj) == 0x0ABA,
           "stick pair arms charge cancellation while Y is active");
     *(uint16_t*)(obj + 0x9B42) = 0xFFFF;
     ShurikenHitEffect(0x7770);

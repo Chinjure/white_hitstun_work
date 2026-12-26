@@ -695,9 +695,10 @@ void TryCancelChargeForShurikenStick(uintptr_t base, uint64_t nowMs) {
         nowMs);
 
     // The hit-check itself leaves the charge action animating in place. Queue
-    // the same native hit-reaction pose used by the verified charge-cancel
-    // path so the character visibly leaves the charge instead of merely
-    // having its timer reset underneath the charge pose.
+    // a light stagger reaction so the character visibly leaves the charge
+    // without playing the launch/knockback pose (0x0AEF) that the old default
+    // selected. The default learned from normal non-charging shuriken hits is
+    // 0x0ABA (0x0AB8 and 0x0ABB are the other observed light-flinch variants).
     ApplyPendingReaction(base, "explosive shuriken stuck during charge", 30);
 }
 

@@ -156,7 +156,7 @@ bool projectileHitstunEnabled = false;
 int projectileHitstunGraceMs = 50;
 // 0x0AEF was captured from the native player reaction in the first live test
 // of this patch. -1 enables automatic learning instead.
-int projectileHitstunReactionAnim = 0x0AEF;
+int projectileHitstunReactionAnim = 0x0ABA;
 int projectileHitstunRouteMask = 0; // stick interrupt does not depend on delayed route-3 damage
 bool projectileHitstunForceMissedReaction = false;
 bool projectileHitstunCancelCharge = true;
