@@ -27,6 +27,11 @@ volatile uintptr_t hitstunEffectOwner = 0;
 volatile uintptr_t hitstunEffectRequest = 0;
 volatile uintptr_t hitstunEffectExtra = 0;
 volatile LONG hitstunEffectSequence = 0;
+
+// Read by the Input hook on the game thread. While non-zero these raw input
+// bits are removed before the game sees them. The polling thread updates this
+// mask from the 656 ms attack-lock state below.
+volatile uint32_t hitstunBlockedInputMask = 0;
 }
 
 namespace {
@@ -127,8 +132,24 @@ uint64_t g_lastShurikenEffectMs = 0;
 uint64_t g_lastPlayerRoute1HitMs = 0;
 uintptr_t g_shurikenImpactOwner = 0;
 uintptr_t g_playerRoute1Attacker = 0;
-bool g_shurikenEffectDuringCharge = false;
 constexpr uint64_t kShurikenImpactPairWindowMs = 200;
+
+// Post-stick attack ban. XInput-style action bits observed in the live log:
+//   0x20 = shuriken / ninpo modifier, 0x40 = quick attack,
+//   0x80 = strong attack / UT charge, 0x4000 = projectile weapon (RT),
+//   0x1000 = guard (LB, and guard+direction starts a dodge),
+//   0x000F0000 = left-stick / WASD movement direction.
+// Ninpo is Y+B (0x80|0x20); the Input hook leaves both through only when the
+// physical raw input contains that pair. Q/E etc. only alter which physical
+// device bit produces these same logical action bits.
+constexpr uint32_t kAttackBlockInputBits = 0x20u | 0x40u | 0x80u | 0x4000u;
+constexpr uint32_t kGuardInputBit = 0x1000u;
+constexpr uint32_t kMoveInputBits = 0x000F0000u;
+constexpr uint64_t kAttackLockDurationMs = 656;
+bool g_attackLockActive = false;
+uint64_t g_attackLockStartedMs = 0;
+uint64_t g_attackLockUntilMs = 0;
+bool g_guardHeldDuringAttackLock = false;
 
 constexpr uint16_t kKnownReactionAnims[] = {
     // Values learned from the first live log (all were observed as new
@@ -645,9 +666,81 @@ void MaintainChargeCancellation(uintptr_t base, uint64_t nowMs) {
 // charge is active, interrupt that charge here and keep Y masked until the
 // physical button is released. This never waits for the delayed route-3
 // explosion damage.
-void TryCancelChargeForShurikenStick(uintptr_t base, uint64_t nowMs) {
-    if (!projectileHitstunEnabled || !projectileHitstunCancelCharge) return;
-    if (g_chargeCancelUntilRelease) return;
+void SetBlockedInputMask(uint32_t mask) {
+    InterlockedExchange(
+        reinterpret_cast<volatile LONG*>(&hitstunBlockedInputMask),
+        static_cast<LONG>(mask));
+}
+
+void EndAttackLock(uint64_t nowMs, const char* reason) {
+    if (!g_attackLockActive) return;
+    const unsigned long long elapsed =
+        static_cast<unsigned long long>(nowMs - g_attackLockStartedMs);
+    g_attackLockActive = false;
+    g_attackLockUntilMs = 0;
+    g_guardHeldDuringAttackLock = false;
+    SetBlockedInputMask(0);
+    HitstunLog(
+        "[%llu] hitstun: ATTACK LOCK ended reason=%s elapsed=%llu ms",
+        nowMs, reason, elapsed);
+}
+
+void StartAttackLock(uint64_t nowMs) {
+    const uint32_t rawInput = *reinterpret_cast<volatile uint32_t*>(&userInput);
+    g_attackLockActive = true;
+    g_attackLockStartedMs = nowMs;
+    g_attackLockUntilMs = nowMs + kAttackLockDurationMs;
+    g_guardHeldDuringAttackLock = (rawInput & kGuardInputBit) != 0;
+    SetBlockedInputMask(kAttackBlockInputBits);
+    HitstunLog(
+        "[%llu] hitstun: ATTACK LOCK started duration=%llu ms "
+        "blockedMask=0x%08X rawInput=0x%08X guardHeld=%d resetReason=none",
+        nowMs, static_cast<unsigned long long>(kAttackLockDurationMs),
+        kAttackBlockInputBits, rawInput,
+        g_guardHeldDuringAttackLock ? 1 : 0);
+}
+
+// Keep the attack lock current and let the two allowed defensive actions end
+// it early. Guard (0x1000) plus movement (0x000F0000) is the game's dodge
+// command. A guard press only counts as a completed guard action once the
+// guard button is actually released; merely holding it does not let an attack
+// bypass the lock. Ninpo (Y+B) is allowed by the Input hook instead.
+void RefreshAttackLock(uint64_t nowMs) {
+    if (!g_attackLockActive) {
+        if (hitstunBlockedInputMask != 0) SetBlockedInputMask(0);
+        return;
+    }
+
+    const uint32_t rawInput = *reinterpret_cast<volatile uint32_t*>(&userInput);
+    const bool guardDown = (rawInput & kGuardInputBit) != 0;
+    const bool moving = (rawInput & kMoveInputBits) != 0;
+
+    if (guardDown && moving) {
+        EndAttackLock(nowMs, "dodge input (guard + movement)");
+        return;
+    }
+    if (guardDown) {
+        g_guardHeldDuringAttackLock = true;
+    }
+    if (g_guardHeldDuringAttackLock && !guardDown) {
+        EndAttackLock(nowMs, "guard action released/completed");
+        return;
+    }
+    if (nowMs - g_attackLockStartedMs >= kAttackLockDurationMs) {
+        EndAttackLock(nowMs, "656 ms elapsed");
+        return;
+    }
+    SetBlockedInputMask(kAttackBlockInputBits);
+}
+
+// A confirmed EFF_EX_SYURI_HIT + immediate route-1 player hit from the same
+// attacker slot. Every stick starts (or refreshes) the 656 ms attack ban.
+// If the player was charging, also clear the charge record at this same stick
+// moment and queue the light stagger reaction 0x0ABA. The attack ban itself
+// hides Y/X/shuriken/projectile bits in the Input hook, so holding Y cannot
+// immediately restart the charge.
+void HandlePairedShurikenStick(uintptr_t base, uint64_t nowMs) {
+    if (!projectileHitstunEnabled) return;
     if (g_lastShurikenEffectMs == 0 || g_lastPlayerRoute1HitMs == 0) return;
     if (nowMs - g_lastShurikenEffectMs > kShurikenImpactPairWindowMs ||
         nowMs - g_lastPlayerRoute1HitMs > kShurikenImpactPairWindowMs) {
@@ -661,8 +754,18 @@ void TryCancelChargeForShurikenStick(uintptr_t base, uint64_t nowMs) {
         g_shurikenImpactOwner != g_playerRoute1Attacker) {
         return;
     }
-    if (!g_shurikenEffectDuringCharge) return;
 
+    const bool lockWasActive = g_attackLockActive;
+    // Consume both halves so one stick cannot be handled twice by the other
+    // poll ordering, and so another effect later must establish a new pair.
+    g_lastShurikenEffectMs = 0;
+    g_lastPlayerRoute1HitMs = 0;
+    g_shurikenImpactOwner = 0;
+    g_playerRoute1Attacker = 0;
+
+    StartAttackLock(nowMs);
+
+    if (!projectileHitstunCancelCharge) return;
     const uint32_t rawInput = *reinterpret_cast<volatile uint32_t*>(&userInput);
     if ((rawInput & 0x80u) == 0) return;
 
@@ -672,34 +775,40 @@ void TryCancelChargeForShurikenStick(uintptr_t base, uint64_t nowMs) {
     const bool recentlyCharging =
         g_lastChargeActiveMs != 0 &&
         nowMs - g_lastChargeActiveMs <= 250;
-    if (!chargeRecordActive && !recentlyCharging) return;
+    // At the first stick the game may already have zeroed the timer in this
+    // frame; accept the recent-charge evidence in that case. Repeated sticks
+    // while the lock is active must not re-apply the stagger animation.
+    if (!chargeRecordActive && (lockWasActive || !recentlyCharging)) return;
 
-    // Consume both halves so one stick cannot be handled twice by the other
-    // poll ordering, and so another effect later in the same charge must
-    // establish a new impact pair.
-    g_lastShurikenEffectMs = 0;
-    g_lastPlayerRoute1HitMs = 0;
-    g_shurikenImpactOwner = 0;
-    g_playerRoute1Attacker = 0;
-    g_shurikenEffectDuringCharge = false;
-
+    ResetChargeProgress(
+        base, "explosive shuriken stuck (EX_SYURI_HIT impact + player hit-check)", true);
+    // Keep the held strong-attack/Y bit hidden until the physical release as
+    // well, otherwise a still-held Y would restart charging as soon as the
+    // 656 ms attack lock expires. This is the original charge-cancel lock,
+    // now actually enforced by the post-device-poll input hook.
     g_chargeCancelUntilRelease = true;
     g_chargeCancelStartedMs = nowMs;
     g_chargeMaintenanceResets = 0;
     InterlockedExchange(&hitstunSuppressChargeInput, 1);
-    ResetChargeProgress(
-        base, "explosive shuriken stuck (EX_SYURI_HIT impact + player hit-check)", true);
     HitstunLog(
-        "[%llu] hitstun: SHURIKEN STICK interrupted charge; Y input masked "
-        "until the physical button is released (explosion not required)",
-        nowMs);
+        "[%llu] hitstun: SHURIKEN STICK interrupted charge; attack inputs "
+        "blocked for %llu ms (dodge/guard/ninpo allowed, explosion not required)",
+        nowMs, static_cast<unsigned long long>(kAttackLockDurationMs));
 
-    // The hit-check itself leaves the charge action animating in place. Queue
-    // a light stagger reaction so the character visibly leaves the charge
-    // without playing the launch/knockback pose (0x0AEF) that the old default
-    // selected. The default learned from normal non-charging shuriken hits is
-    // 0x0ABA (0x0AB8 and 0x0ABB are the other observed light-flinch variants).
-    ApplyPendingReaction(base, "explosive shuriken stuck during charge", 30);
+    // v17: the v16 live log proved that merely clearing charge progress is
+    // NOT enough to enter hitstun. The game's response to a charging player
+    // is to play the release sequence (for example 0x0453 -> 0x0455 -> 0x0456)
+    // even when Y is already hidden and its previous-frame snapshot was
+    // cleared. That is a charge-state reaction, not a hitstun reaction.
+    //
+    // Queue the same light stagger that the game itself uses for a shot that
+    // lands outside a charge (observed as 0x0ABA on the first stick in the
+    // v16 log). Writing the game's pending-animation field is how v12
+    // interrupted the charge successfully. This is deliberately scoped to
+    // an active charge only: non-charging sticks, melee hits, throws and the
+    // delayed explosion never get this write. The animation is configurable
+    // through hitstunReactionAnim (default 0x0ABA for this charge-break path).
+    ApplyPendingReaction(base, "charge-break light stagger on shuriken stick", 30);
 }
 
 void LogInputAndAnimationChanges() {
@@ -751,17 +860,24 @@ void LogInputAndAnimationChanges() {
     const ChargeState charge = ReadChargeState(reinterpret_cast<uintptr_t>(
         reinterpret_cast<uint8_t*>(pAnimAddress) - 0x3380E30));
     if (charge.valid && (charge.timer > 0.0f || charge.stage != 0 ||
-                         g_chargeCancelUntilRelease)) {
+                         g_chargeCancelUntilRelease || g_attackLockActive)) {
         const uint64_t nowMs = GetTickCount64();
         if (nowMs - g_lastChargeLogMs >= 100) {
+            const unsigned long long remaining =
+                g_attackLockActive && g_attackLockUntilMs > nowMs
+                    ? static_cast<unsigned long long>(g_attackLockUntilMs - nowMs)
+                    : 0ULL;
             HitstunLog(
                 "[%llu] hitstun: charge timer=%.3f threshold1=%.3f threshold2=%.3f "
-                "stage=%u rawInput=0x%08X gameInput=0x%08X locked=%d masked=%ld resets=%u",
+                "stage=%u rawInput=0x%08X gameInput=0x%08X locked=%d masked=%ld "
+                "resets=%u attackLock=%d remainMs=%llu blockMask=0x%08X guardHeld=%d",
                 nowMs, charge.timer, charge.threshold1, charge.threshold2,
                 static_cast<unsigned>(charge.stage), input,
                 hitstunGameInputAfterMask,
                 g_chargeCancelUntilRelease ? 1 : 0,
-                hitstunSuppressChargeInput, g_chargeMaintenanceResets);
+                hitstunSuppressChargeInput, g_chargeMaintenanceResets,
+                g_attackLockActive ? 1 : 0, remaining,
+                hitstunBlockedInputMask, g_guardHeldDuringAttackLock ? 1 : 0);
             g_lastChargeLogMs = nowMs;
         }
     }
@@ -776,6 +892,7 @@ void PollProjectileHitstun(uintptr_t moduleBase) {
     const uint16_t currentAnim = *reinterpret_cast<volatile uint16_t*>(pAnimAddress);
     LogInputAndAnimationChanges();
     MaintainChargeCancellation(moduleBase, nowMs);
+    RefreshAttackLock(nowMs);
 
     {
         // Remember that the player was charging, independently of the debug
@@ -819,14 +936,7 @@ void PollProjectileHitstun(uintptr_t moduleBase) {
         if (projectileHitstunEnabled && !ownerIsPlayerSlot && !ownerIsPlayerObject) {
             g_lastShurikenEffectMs = nowMs;
             g_shurikenImpactOwner = owner;
-            const bool chargeActive =
-                charge.valid && (charge.timer > 0.0001f || charge.stage != 0);
-            const bool chargeRecent =
-                g_lastChargeActiveMs != 0 &&
-                nowMs - g_lastChargeActiveMs <= 250;
-            g_shurikenEffectDuringCharge =
-                (input & 0x80u) != 0 && (chargeActive || chargeRecent);
-            TryCancelChargeForShurikenStick(moduleBase, nowMs);
+            HandlePairedShurikenStick(moduleBase, nowMs);
         }
     }
 
@@ -911,7 +1021,7 @@ void PollProjectileHitstun(uintptr_t moduleBase) {
                 // snapshot; the reverse ordering is handled at the effect.
                 g_lastPlayerRoute1HitMs = nowMs;
                 g_playerRoute1Attacker = hitstunAttackerSlot;
-                TryCancelChargeForShurikenStick(moduleBase, nowMs);
+                HandlePairedShurikenStick(moduleBase, nowMs);
             } else {
                 // Full-damage wrappers and the part-damage paths are the
                 // non-hit-check (projectile/trap/DoT) family. Route 3 is only
@@ -951,10 +1061,11 @@ void PollProjectileHitstun(uintptr_t moduleBase) {
         g_lastPlayerRoute1HitMs = 0;
         g_shurikenImpactOwner = 0;
         g_playerRoute1Attacker = 0;
-        g_shurikenEffectDuringCharge = false;
+        EndAttackLock(nowMs, "patch disabled");
         g_observation.active = false;
     }
 
+    RefreshAttackLock(nowMs);
     g_previousAnim = currentAnim;
     g_havePreviousAnim = true;
     TraceReactionResult(moduleBase, nowMs);

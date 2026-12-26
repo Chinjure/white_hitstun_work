@@ -230,17 +230,24 @@ int main() {
     userInput = 0;
     PollProjectileHitstun((uintptr_t)base);
 
-    // ---- v11: interrupt at the stick, not at the delayed route-3 explosion ----
-    // v12 keeps this interrupt but uses the light stagger reaction seen after
-    // normal non-charging explosive-shuriken sticks instead of the launch
-    // reaction 0x0AEF.
+    // ---- v11-v17: stick timing, charge-break stagger, and 656 ms attack lock ----
+    // v17: a confirmed stick that breaks an active charge queues the light
+    // stagger (0x0ABA by default). The v16 live log showed the game's own
+    // charge-state response is a release attack, not hitstun. Sticks outside
+    // a charge, ordinary melee hits and throws are still left native.
+    // v13: every confirmed stick also hides attack inputs for 656 ms. Guard
+    // (0x1000), movement/dodge (0x1000 + 0x000F0000) and ninpo (Y+B) remain
+    // available; completing/releasing a guard or starting a dodge ends the
+    // attack lock immediately.
+    constexpr uint32_t kAttackMaskExpected = 0x20u | 0x40u | 0x80u | 0x4000u;
     projectileHitstunReactionAnim = 0x0ABA;
-    // The live log showed the stick as two native events in the same impact:
-    // the EFF_EX_SYURI_HIT effect and the immediate route-1 player hit-check
-    // (whose attacker slot is the same as the effect owner). The later
-    // route-3 explosion must no longer be the event that resets the charge.
-    Sleep(150);
+    userInput = 0;
+    Sleep(700);
     PollProjectileHitstun((uintptr_t)base);
+    Check(hitstunBlockedInputMask == 0, "no attack lock before any stick");
+
+    // The delayed route-3 explosion must not start the attack lock, reset the
+    // charge, or change the pending animation.
     *(uint16_t*)(chargeRecord) = 2;
     *(float*)(chargeRecord + 0x14) = 0.75f;
     userInput = 0x80;
@@ -250,39 +257,37 @@ int main() {
     PollProjectileHitstun((uintptr_t)base);
     Check(*(uint16_t*)(chargeRecord) == 2 && *(float*)(chargeRecord + 0x14) == 0.75f,
           "the delayed route-3 explosion alone no longer resets charge progress");
-    Check(hitstunSuppressChargeInput == 0,
-          "the delayed route-3 explosion alone no longer masks Y");
-    PollProjectileHitstun((uintptr_t)base);
-    Check(hitstunSuppressChargeInput == 0,
-          "route-3-only observation never arms a charge-cancel lock");
+    Check(hitstunBlockedInputMask == 0,
+          "the delayed route-3 explosion alone never starts the attack lock");
     userInput = 0;
     PollProjectileHitstun((uintptr_t)base);
     *(uint16_t*)(obj + 0x9B42) = 0xFFFF;
 
     // An effect on its own is not enough: a genuine stick also carries the
     // immediate player route-1 hit-check from the same attacker slot.
+    *(uint16_t*)(chargeRecord) = 2;
+    *(float*)(chargeRecord + 0x14) = 0.75f;
+    userInput = 0x80;
     ShurikenHitEffect(0xABC0);
     PollProjectileHitstun((uintptr_t)base);
     Check(*(uint16_t*)(chargeRecord) == 2 && *(float*)(chargeRecord + 0x14) == 0.75f &&
-          hitstunSuppressChargeInput == 0 && Pending(obj) == 0xFFFF,
-          "EX_SYURI_HIT effect without a matching player hit does not cancel charge");
+          hitstunBlockedInputMask == 0 && Pending(obj) == 0xFFFF,
+          "EX_SYURI_HIT effect without a matching player hit does not start the lock");
 
     // A normal enemy hit right after that effect from a different attacker is
-    // not the same impact and must leave the charge alone too.
-    userInput = 0x80;
+    // not the same impact and must leave the charge/lock alone too.
     Damage((uintptr_t)base, 0x15C3F72, 0xFC2A81);
     hitstunAttackerSlot = 0xDEF0;
     PollProjectileHitstun((uintptr_t)base);
     Check(*(uint16_t*)(chargeRecord) == 2 && *(float*)(chargeRecord + 0x14) == 0.75f &&
-          hitstunSuppressChargeInput == 0,
+          hitstunBlockedInputMask == 0,
           "effect and hit-check from different attackers do not combine");
-    Sleep(150); // let the half-pair window expire
+    Sleep(250); // let the half-pair window expire
     PollProjectileHitstun((uintptr_t)base);
     userInput = 0;
     PollProjectileHitstun((uintptr_t)base);
 
     // Ordering 1: effect first, then its player hit-check arrives next poll.
-    // A matching pair cancels at the stick and queues the native reaction.
     *(uint16_t*)(chargeRecord) = 2;
     *(float*)(chargeRecord + 0x14) = 0.75f;
     userInput = 0x80;
@@ -290,41 +295,37 @@ int main() {
     *(uint16_t*)(obj + 0x9B40) = 0x0453;
     ShurikenHitEffect(0xABC0);
     PollProjectileHitstun((uintptr_t)base);
-    Check(*(uint16_t*)(chargeRecord) == 2 && *(float*)(chargeRecord + 0x14) == 0.75f,
-          "effect alone does not cancel before the matching hit-check is seen");
+    Check(*(uint16_t*)(chargeRecord) == 2 && *(float*)(chargeRecord + 0x14) == 0.75f &&
+          hitstunBlockedInputMask == 0,
+          "effect alone does not start the lock before the matching hit-check is seen");
     Damage((uintptr_t)base, 0x15C3F72, 0xFC2A81);
     hitstunAttackerSlot = 0xABC0;
     PollProjectileHitstun((uintptr_t)base);
     Check(*(uint16_t*)(chargeRecord) == 0 && *(float*)(chargeRecord + 0x14) == 0.0f,
           "matching stick pair resets charge timer and stage immediately");
-    Check(hitstunSuppressChargeInput == 1,
-          "matching stick pair masks Y while the charge is being interrupted");
+    Check(hitstunBlockedInputMask == kAttackMaskExpected,
+          "matching stick pair starts the 656 ms attack lock mask");
+    Check((hitstunBlockedInputMask & (0x10u | 0x1000u)) == 0,
+          "attack lock leaves jump, guard and movement bits untouched");
     Check(Pending(obj) == 0x0ABA,
-          "matching stick pair queues the native hit-reaction pose");
+          "matching stick pair queues the 0x0ABA light stagger");
+    Check(ctx[0x770] == 0,
+          "charge-break stagger clears the hit-confirm byte");
     userInput = 0;
     PollProjectileHitstun((uintptr_t)base);
-    Check(hitstunSuppressChargeInput == 0, "releasing Y removes the input mask");
+    Check(hitstunBlockedInputMask == kAttackMaskExpected && hitstunSuppressChargeInput == 0,
+          "releasing Y alone keeps the timed attack lock, not the old release-mask");
 
-    // Lock stays armed while the physical Y press remains held, and the game
-    // must not start charging again underneath the reaction.
-    *(uint16_t*)(chargeRecord) = 2;
-    *(float*)(chargeRecord + 0x14) = 0.75f;
-    userInput = 0x80;
-    *(uint16_t*)(obj + 0x9B42) = 0xFFFF;
-    ShurikenHitEffect(0xABC0);
-    Damage((uintptr_t)base, 0x15C3F72, 0xFC2A81);
-    hitstunAttackerSlot = 0xABC0;
+    // Holding guard does not bypass the lock; releasing the guard after it
+    // was actually held completes the defensive action and ends the lock.
+    userInput = 0x1000;
     PollProjectileHitstun((uintptr_t)base);
-    *(uint16_t*)(chargeRecord) = 1;
-    *(float*)(chargeRecord + 0x14) = 0.05f;
-    PollProjectileHitstun((uintptr_t)base);
-    Check(*(uint16_t*)(chargeRecord) == 0 && *(float*)(chargeRecord + 0x14) == 0.0f,
-          "charge progress stays invalidated while Y remains held after a stick");
-    Check(userInput == 0x80,
-          "the physical input snapshot remains available for release detection");
+    Check(hitstunBlockedInputMask == kAttackMaskExpected,
+          "holding guard alone does not cancel the attack lock");
     userInput = 0;
     PollProjectileHitstun((uintptr_t)base);
-    Check(hitstunSuppressChargeInput == 0, "releasing Y clears the stick-cancel mask");
+    Check(hitstunBlockedInputMask == 0,
+          "completing/releasing guard cancels the attack lock immediately");
 
     // Ordering 2: the hit-check is consumed first, then the matching effect.
     *(uint16_t*)(chargeRecord) = 2;
@@ -334,13 +335,78 @@ int main() {
     Damage((uintptr_t)base, 0x15C3F72, 0xFC2A81);
     hitstunAttackerSlot = 0x1230;
     PollProjectileHitstun((uintptr_t)base);
-    Check(*(uint16_t*)(chargeRecord) == 2 && hitstunSuppressChargeInput == 0,
+    Check(*(uint16_t*)(chargeRecord) == 2 && *(float*)(chargeRecord + 0x14) == 0.75f &&
+          hitstunBlockedInputMask == 0,
           "ordinary hit-check alone does not cancel before the stick effect");
     ShurikenHitEffect(0x1230);
     PollProjectileHitstun((uintptr_t)base);
     Check(*(uint16_t*)(chargeRecord) == 0 && *(float*)(chargeRecord + 0x14) == 0.0f &&
-          hitstunSuppressChargeInput == 1 && Pending(obj) == 0x0ABA,
-          "matching effect after its hit-check cancels and queues the reaction");
+          hitstunBlockedInputMask == kAttackMaskExpected && Pending(obj) == 0x0ABA,
+          "matching effect after its hit-check also queues the charge-break stagger");
+    userInput = 0;
+    PollProjectileHitstun((uintptr_t)base);
+    // Let this lock expire (656 ms) before the next independent case.
+    Sleep(700);
+    PollProjectileHitstun((uintptr_t)base);
+    Check(hitstunBlockedInputMask == 0, "attack lock expires after 656 ms");
+
+    // v15: after a charge-cancelling stick, holding Y must not auto-restart
+    // the charge when the 656 ms attack lock ends. The Y bit stays hidden
+    // until the physical button is released.
+    *(uint16_t*)(chargeRecord) = 2;
+    *(float*)(chargeRecord + 0x14) = 0.75f;
+    userInput = 0x80;
+    *(uint16_t*)(obj + 0x9B42) = 0xFFFF;
+    ShurikenHitEffect(0xCE01);
+    Damage((uintptr_t)base, 0x15C3F72, 0xFC2A81);
+    hitstunAttackerSlot = 0xCE01;
+    PollProjectileHitstun((uintptr_t)base);
+    Check(*(uint16_t*)(chargeRecord) == 0 && *(float*)(chargeRecord + 0x14) == 0.0f &&
+          hitstunSuppressChargeInput == 1 && hitstunBlockedInputMask == kAttackMaskExpected,
+          "charging stick suppresses held Y in addition to the timed attack lock");
+    *(uint16_t*)(chargeRecord) = 1;
+    *(float*)(chargeRecord + 0x14) = 0.05f;
+    PollProjectileHitstun((uintptr_t)base);
+    Check(*(uint16_t*)(chargeRecord) == 0 && *(float*)(chargeRecord + 0x14) == 0.0f &&
+          hitstunSuppressChargeInput == 1,
+          "held Y cannot advance charge progress while suppressed");
+    Sleep(700);
+    PollProjectileHitstun((uintptr_t)base);
+    Check(hitstunBlockedInputMask == 0 && hitstunSuppressChargeInput == 1,
+          "Y stays suppressed after the attack lock expires until physical release");
+    *(uint16_t*)(chargeRecord) = 1;
+    *(float*)(chargeRecord + 0x14) = 0.05f;
+    PollProjectileHitstun((uintptr_t)base);
+    Check(*(uint16_t*)(chargeRecord) == 0 && *(float*)(chargeRecord + 0x14) == 0.0f,
+          "held Y still cannot restart charge after the attack lock expires");
+    userInput = 0;
+    PollProjectileHitstun((uintptr_t)base);
+    Check(hitstunSuppressChargeInput == 0, "releasing Y clears the held-Y suppression");
+
+    // A non-charging stick still starts the attack lock, but does not touch
+    // the (inactive) charge record or force a hit-reaction animation.
+    *(uint16_t*)(chargeRecord) = 2;
+    *(float*)(chargeRecord + 0x14) = 0.75f;
+    userInput = 0;
+    *(uint16_t*)(obj + 0x9B42) = 0xFFFF;
+    ShurikenHitEffect(0xBC01);
+    Damage((uintptr_t)base, 0x15C3F72, 0xFC2A81);
+    hitstunAttackerSlot = 0xBC01;
+    PollProjectileHitstun((uintptr_t)base);
+    Check(*(uint16_t*)(chargeRecord) == 2 && *(float*)(chargeRecord + 0x14) == 0.75f &&
+          Pending(obj) == 0xFFFF && hitstunBlockedInputMask == kAttackMaskExpected,
+          "non-charging stick starts the attack lock without resetting charge/reaction");
+
+    // Movement alone is not a dodge. Guard+movement is the dodge command and
+    // ends the attack lock immediately.
+    userInput = 0x00080000;
+    PollProjectileHitstun((uintptr_t)base);
+    Check(hitstunBlockedInputMask == kAttackMaskExpected,
+          "movement without guard does not cancel the attack lock");
+    userInput = 0x00081000;
+    PollProjectileHitstun((uintptr_t)base);
+    Check(hitstunBlockedInputMask == 0,
+          "dodge input (guard + movement) cancels the attack lock immediately");
     userInput = 0;
     PollProjectileHitstun((uintptr_t)base);
 
@@ -357,15 +423,16 @@ int main() {
     Damage((uintptr_t)base, 0x15C3F72, 0xFC2A81);
     hitstunAttackerSlot = 0x4560;
     PollProjectileHitstun((uintptr_t)base);
-    Check(hitstunSuppressChargeInput == 1 && Pending(obj) == 0x0ABA,
-          "stick with an already-cleared charge timer still cancels using recent charge evidence");
+    Check(hitstunBlockedInputMask == kAttackMaskExpected && Pending(obj) == 0x0ABA,
+          "stick with an already-cleared charge timer still queues the charge-break stagger");
+    userInput = 0x00081000;
+    PollProjectileHitstun((uintptr_t)base);
+    Check(hitstunBlockedInputMask == 0, "dodge clears a zero-timer stick lock");
     userInput = 0;
     PollProjectileHitstun((uintptr_t)base);
-    Check(hitstunSuppressChargeInput == 0,
-          "zero-timer stick lock is released with Y");
 
-    // Once the stick-cancel is active, repeated hit/effect pairs while Y stays
-    // held must not re-apply the reaction.
+    // A second stick while the lock is active refreshes its duration but must
+    // not re-apply the stagger reaction (the first hit already reset charge).
     *(uint16_t*)(chargeRecord) = 2;
     *(float*)(chargeRecord + 0x14) = 0.75f;
     userInput = 0x80;
@@ -374,50 +441,59 @@ int main() {
     Damage((uintptr_t)base, 0x15C3F72, 0xFC2A81);
     hitstunAttackerSlot = 0x7770;
     PollProjectileHitstun((uintptr_t)base);
-    Check(hitstunSuppressChargeInput == 1 && Pending(obj) == 0x0ABA,
-          "stick pair arms charge cancellation while Y is active");
+    Check(hitstunBlockedInputMask == kAttackMaskExpected && Pending(obj) == 0x0ABA,
+          "first stick in a pair arms the attack lock and queues the charge-break stagger");
     *(uint16_t*)(obj + 0x9B42) = 0xFFFF;
     ShurikenHitEffect(0x7770);
     Damage((uintptr_t)base, 0x15C3F72, 0xFC2A81);
     hitstunAttackerSlot = 0x7770;
     PollProjectileHitstun((uintptr_t)base);
-    Check(Pending(obj) == 0xFFFF && hitstunSuppressChargeInput == 1,
-          "repeated stick pair while lock is held does not re-apply the reaction");
+    Check(Pending(obj) == 0xFFFF && hitstunBlockedInputMask == kAttackMaskExpected,
+          "repeated stick while lock is held does not re-apply the reaction");
+    Sleep(500);
+    PollProjectileHitstun((uintptr_t)base);
+    Check(hitstunBlockedInputMask == kAttackMaskExpected,
+          "a second stick refreshes the 656 ms attack lock duration");
+    userInput = 0x00081000;
+    PollProjectileHitstun((uintptr_t)base);
+    Check(hitstunBlockedInputMask == 0, "dodge clears the refreshed lock");
     userInput = 0;
     PollProjectileHitstun((uintptr_t)base);
 
-    // With Y not held there is no charge to interrupt, even for a matching pair.
-    *(uint16_t*)(chargeRecord) = 2;
-    *(float*)(chargeRecord + 0x14) = 0.75f;
-    userInput = 0;
-    *(uint16_t*)(obj + 0x9B42) = 0xFFFF;
-    ShurikenHitEffect(0x8880);
-    Damage((uintptr_t)base, 0x15C3F72, 0xFC2A81);
-    hitstunAttackerSlot = 0x8880;
-    PollProjectileHitstun((uintptr_t)base);
-    Check(*(uint16_t*)(chargeRecord) == 2 && *(float*)(chargeRecord + 0x14) == 0.75f &&
-          hitstunSuppressChargeInput == 0,
-          "stick impact without Y held leaves charge state untouched");
-    Sleep(150);
-    PollProjectileHitstun((uintptr_t)base);
-
-    // The stick-cancel behaviour has its own off switch.
+    // Disabling only the charge-interrupt feature still leaves the new attack
+    // lock active; the lock is part of the same stick event.
     *(uint16_t*)(chargeRecord) = 2;
     *(float*)(chargeRecord + 0x14) = 0.75f;
     userInput = 0x80;
     *(uint16_t*)(obj + 0x9B42) = 0xFFFF;
     projectileHitstunCancelCharge = false;
-    ShurikenHitEffect(0x7770);
+    ShurikenHitEffect(0xAAAA);
     Damage((uintptr_t)base, 0x15C3F72, 0xFC2A81);
-    hitstunAttackerSlot = 0x7770;
+    hitstunAttackerSlot = 0xAAAA;
     PollProjectileHitstun((uintptr_t)base);
-    Check(*(uint16_t*)(chargeRecord) == 2 && *(float*)(chargeRecord + 0x14) == 0.75f,
-          "stick-based charge cancellation can be disabled in the configuration");
-    Check(hitstunSuppressChargeInput == 0,
-          "disabled stick-based charge cancellation does not mask input");
+    Check(*(uint16_t*)(chargeRecord) == 2 && *(float*)(chargeRecord + 0x14) == 0.75f &&
+          Pending(obj) == 0xFFFF && hitstunBlockedInputMask == kAttackMaskExpected,
+          "attack lock still applies when charge-cancel option is disabled");
     projectileHitstunCancelCharge = true;
+    userInput = 0x00081000;
+    PollProjectileHitstun((uintptr_t)base);
+    Check(hitstunBlockedInputMask == 0, "dodge clears lock from disabled-charge case");
     userInput = 0;
     PollProjectileHitstun((uintptr_t)base);
+
+    // Disabling the whole patch must clear an active lock immediately.
+    userInput = 0;
+    *(uint16_t*)(obj + 0x9B42) = 0xFFFF;
+    ShurikenHitEffect(0xDD01);
+    Damage((uintptr_t)base, 0x15C3F72, 0xFC2A81);
+    hitstunAttackerSlot = 0xDD01;
+    PollProjectileHitstun((uintptr_t)base);
+    Check(hitstunBlockedInputMask == kAttackMaskExpected,
+          "precondition: stick starts lock before disabling");
+    projectileHitstunEnabled = false;
+    PollProjectileHitstun((uintptr_t)base);
+    Check(hitstunBlockedInputMask == 0, "disabling the patch clears the attack lock");
+    projectileHitstunEnabled = true;
 
     // Disabled: never touch the pending field.
     *(uint16_t*)(obj + 0x9B42) = 0xFFFF;

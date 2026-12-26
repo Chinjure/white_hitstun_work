@@ -27,6 +27,7 @@ extern "C" void InjectRecoveryPunish();
 extern "C" void InjectIDrop();
 extern "C" void InjectUTCharge();
 extern "C" void InjectInput();
+extern "C" void InjectInputPostMask();
 extern "C" void InjectLockCam();
 extern "C" void InjectCamShake();
 extern "C" void InjectUltimateCharge();

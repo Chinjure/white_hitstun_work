@@ -23,4 +23,5 @@ extern volatile uintptr_t hitstunEffectOwner;
 extern volatile uintptr_t hitstunEffectRequest;
 extern volatile uintptr_t hitstunEffectExtra;
 extern volatile LONG hitstunEffectSequence;
+extern volatile uint32_t hitstunBlockedInputMask;
 }

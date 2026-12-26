@@ -64,6 +64,7 @@ extern "C" uintptr_t returnInjectIDrop;
 extern "C" uintptr_t returnInjectUTCharge;
 
 extern "C" uintptr_t returnInjectInput;
+extern "C" uintptr_t returnInjectInputPost;
 
 extern "C" uintptr_t returnInjectLockCam;
 

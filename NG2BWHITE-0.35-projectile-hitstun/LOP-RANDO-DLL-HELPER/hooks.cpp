@@ -191,24 +191,85 @@ __attribute__((naked)) void InjectInput() {
     ".intel_syntax noprefix;"
         "mov rdi,rcx;"
         "mov eax, [rcx + 0x48];"
-        // Keep the physical input in userInput. The charge-cancel code uses
-        // it to wait for a real button release, while the game receives a
-        // temporarily masked Y bit after a hit interrupted UT charging.
-        "mov [rip + userInput], eax;"
-        "cmp dword ptr [rip + hitstunSuppressChargeInput], 0;"
-        "je hitstunInputNotMasked;"
-        "test eax, 0x80;"
-        "jz hitstunInputReleased;"
-        "and eax, 0xFFFFFF7F;"
-        "jmp hitstunInputNotMasked;"
-        "hitstunInputReleased:"
-        "mov dword ptr [rip + hitstunSuppressChargeInput], 0;"
-        "hitstunInputNotMasked:"
-        "mov dword ptr [rip + hitstunGameInputAfterMask], eax;"
-        "mov [rcx + 0x48], eax;"
+        // Save the previous (already post-masked) input as +0x54, the
+        // original function's "previous frame" snapshot. The device poll
+        // that runs right after this hook overwrites +0x48 with fresh raw
+        // device bits, so the actual attack mask is applied in the second
+        // hook below, after that poll and after all analog/digital bits are
+        // assembled.
         "mov [rcx + 0x54], eax;"
         "movzx ebx, byte ptr[rcx + 0x00000099];"
         "jmp QWORD PTR [rip + returnInjectInput];"
+        );
+}
+
+// This hook replaces the input state-machine tail at gamemodule.dll+0xB842E4
+// (original 17 bytes).
+// The earlier InjectInput hook at +0xB8409A runs BEFORE the device poll and
+// its write to +0x48 is overwritten by that poll. Masking there therefore
+// only changed our log value, not the input the game actually consumed.
+// Here +0x48 is the final raw input for this frame. We snapshot it to
+// userInput, remove blocked attack bits, write the masked value back to
+// +0x48, and reproduce the original +0x4B/+0x98 bookkeeping before jumping
+// to +0xB84303 (the normal state-machine continuation).
+__attribute__((naked)) void InjectInputPostMask() {
+    __asm__ volatile(".intel_syntax noprefix;"
+        "mov eax, dword ptr [rdi + 0x48];"
+        "mov dword ptr [rip + userInput], eax;"
+        // v15: if a stick cancelled an active charge, keep the strong-attack
+        // / Y bit hidden from the game until the physical button is released.
+        // This prevents a held Y from automatically resuming charge after the
+        // 656 ms attack lock expires. Applied here (after the device poll!) so
+        // the game really receives the masked value.
+        "cmp dword ptr [rip + hitstunSuppressChargeInput], 0;"
+        "je hitstunPostInputNoChargeMask;"
+        "test eax, 0x80;"
+        "jz hitstunPostInputYReleased;"
+        "and eax, 0xFFFFFF7F;"
+        "jmp hitstunPostInputNoChargeMask;"
+        "hitstunPostInputYReleased:"
+        "mov dword ptr [rip + hitstunSuppressChargeInput], 0;"
+        "hitstunPostInputNoChargeMask:"
+        "mov dword ptr [rdi + 0x48], eax;"
+        // v13 post-stick attack lock. Leave guard/movement/jump feedback
+        // intact. Ninpo is Y+B (0x80|0x20): when both raw bits are held,
+        // keep both so ninpo can fire, but still block X (0x40) and RT
+        // projectile (0x4000).
+        "mov r8d, dword ptr [rip + hitstunBlockedInputMask];"
+        "test r8d, r8d;"
+        "jz hitstunPostInputNoMask;"
+        "mov r9d, eax;"
+        "and r9d, 0xA0;"
+        "cmp r9d, 0xA0;"
+        "jne hitstunPostInputApplyMask;"
+        "and r8d, 0xFFFFFF5F;"
+        "hitstunPostInputApplyMask:"
+        "not r8d;"
+        "and eax, r8d;"
+        "mov dword ptr [rdi + 0x48], eax;"
+        "hitstunPostInputNoMask:"
+        // v16: if this frame removed a bit (attack lock and/or held-Y mask),
+        // also remove it from the previous-frame snapshot +0x54. Otherwise
+        // the edge detector at +0xB84320 sees prev=1 -> current=0 and treats
+        // masking as a physical button release. That spurious Y-release edge
+        // was what triggered the charged-release strong attack in v15.
+        "mov r9d, dword ptr [rip + userInput];"
+        "xor r9d, eax;"
+        "not r9d;"
+        "and dword ptr [rdi + 0x54], r9d;"
+        "mov dword ptr [rip + hitstunGameInputAfterMask], eax;"
+        // Original +0xB842E4..+0xB842F4 semantics:
+        // +0x4B=0; al=1 unless (+0x98==0 && input!=0); +0x98=al.
+        "mov byte ptr [rdi + 0x4b], 0;"
+        "mov al, 1;"
+        "cmp byte ptr [rdi + 0x98], 0;"
+        "jne hitstunPostInputStateDone;"
+        "cmp dword ptr [rdi + 0x48], 0;"
+        "je hitstunPostInputStateDone;"
+        "xor al, al;"
+        "hitstunPostInputStateDone:"
+        "mov byte ptr [rdi + 0x98], al;"
+        "jmp qword ptr [rip + returnInjectInputPost];"
         );
 }
 
@@ -4032,4 +4093,3 @@ void  __attribute__((naked))InjectC() {
         );
 }
 #pragma endregion
-

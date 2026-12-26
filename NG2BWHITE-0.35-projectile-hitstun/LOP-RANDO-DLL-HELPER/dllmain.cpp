@@ -134,10 +134,11 @@ void LoadConfig() {
      storyHPCC = ini.GetBoolValue(L"GAMEPLAY", L"storyHPCC", true);
      projectileHitstunEnabled = ini.GetBoolValue(L"GAMEPLAY", L"projectileHitstun", true);
      projectileHitstunGraceMs = static_cast<int>(ini.GetLongValue(L"GAMEPLAY", L"hitstunNativeWaitMs", 50));
-     // Light stagger reaction. 0x0AEF (the old default) is a launch/knockback
-     // reaction; normal non-charging explosive-shuriken hits use the light
-     // flinch family (0x0AB8/0x0ABA/0x0ABB). 0x0ABA is the value seen on the
-     // clean non-charging stick hits in the v11 live log.
+     // Light stagger for a confirmed stick that breaks an active charge.
+     // Outside a charge the stick leaves the game's own reaction untouched.
+     // The v16 live log showed the charge-state response is a release attack
+     // (0x0453 -> 0x0455 -> 0x0456), so the charge-break path queues 0x0ABA,
+     // the light stagger the game uses for the same shot when not charging.
      projectileHitstunReactionAnim = static_cast<int>(ini.GetLongValue(L"GAMEPLAY", L"hitstunReactionAnim", 0x0ABA));
      projectileHitstunRouteMask = static_cast<int>(ini.GetLongValue(L"GAMEPLAY", L"hitstunDamageRoutes", 0));
      projectileHitstunForceMissedReaction = ini.GetBoolValue(L"GAMEPLAY", L"hitstunForceMissedReaction", false);
@@ -268,6 +269,10 @@ HookInfo hooks[] = {
     {0x15C3BBD,15, InjectIDrop, "InjectIDrop", &returnInjectIDrop,0},
     {0xFAB2E8, 16, InjectUTCharge,"InjectUTCharge", &returnInjectUTCharge,0},
     {0xB8409A, 16, InjectInput, "InjectInput", &returnInjectInput,0},
+    // Second half of the input-chain hook: starts after the device poll has
+    // written the current raw input to +0x48. The stub reproduces the
+    // replaced 17-byte tail and resumes at +0xB84303 (set after ApplyHooks).
+    {0xB842E4, 17, InjectInputPostMask, "InjectInputPostMask", nullptr, 0},
     {0xB843C6, 15, InjectLockCam, "InjectLockCam", &returnInjectLockCam,0},
     {0x103C8E7, 16, InjectCamShake, "InjectCamShake", &returnInjectCamShake,0},
     {0x100538B, 16, InjectUltimateCharge, "InjectUltimateCharge",&returnInjectChargeUltimate,0},
@@ -521,6 +526,11 @@ DWORD WINAPI MainThread(LPVOID param) {
     uintptr_t mentorEnemyHpMulpAddress = masterEnemyHPMulpAddress[1] + baseAddress;
     uintptr_t warriorEnemyHpMulpAddress = masterEnemyHPMulpAddress[2] + baseAddress;
 
+    // InjectInputPostMask consumes +0xB842E4..+0xB842F4 (17 bytes) and then
+    // resumes at the state-machine continuation +0xB84303, not at E4+17.
+    // Publish its jump target before either input hook is installed so a
+    // concurrent game thread can never observe a null continuation.
+    returnInjectInputPost = baseAddress + 0xB84303;
     int hookCount = sizeof(hooks) / sizeof(HookInfo);
     ApplyHooks(hooks, hookCount, baseAddress);
 
@@ -665,10 +675,6 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD dwReason, LPVOID lpReserved) {
 
     return true;
 }
-
-
-
-
 
 
 

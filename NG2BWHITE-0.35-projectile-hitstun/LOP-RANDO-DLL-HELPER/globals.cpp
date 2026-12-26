@@ -66,6 +66,7 @@ uintptr_t returnInjectIDrop = 0;
 uintptr_t returnInjectUTCharge = 0;
 
 uintptr_t returnInjectInput = 0;
+uintptr_t returnInjectInputPost = 0;
 
 uintptr_t returnInjectLockCam = 0;
 
@@ -154,8 +155,10 @@ bool storyHPCC = true;
 // Defaults are replaced by LoadConfig() before normal gameplay begins.
 bool projectileHitstunEnabled = false;
 int projectileHitstunGraceMs = 50;
-// 0x0AEF was captured from the native player reaction in the first live test
-// of this patch. -1 enables automatic learning instead.
+// Light stagger used when a confirmed explosive-shuriken stick breaks an
+// active charge. 0x0ABA is what the game itself chooses for a shot landing
+// outside a charge; v12 confirmed it visibly interrupts the charge. -1 falls
+// back to the learned value instead.
 int projectileHitstunReactionAnim = 0x0ABA;
 int projectileHitstunRouteMask = 0; // stick interrupt does not depend on delayed route-3 damage
 bool projectileHitstunForceMissedReaction = false;
