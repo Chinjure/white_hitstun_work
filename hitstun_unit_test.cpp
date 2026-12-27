@@ -230,16 +230,17 @@ int main() {
     userInput = 0;
     PollProjectileHitstun((uintptr_t)base);
 
-    // ---- v11-v17: stick timing, charge-break stagger, and 656 ms attack lock ----
+    // ---- v11-v18: stick timing, charge-break stagger, and 930 ms action lock ----
     // v17: a confirmed stick that breaks an active charge queues the light
     // stagger (0x0ABA by default). The v16 live log showed the game's own
     // charge-state response is a release attack, not hitstun. Sticks outside
     // a charge, ordinary melee hits and throws are still left native.
-    // v13: every confirmed stick also hides attack inputs for 656 ms. Guard
-    // (0x1000), movement/dodge (0x1000 + 0x000F0000) and ninpo (Y+B) remain
-    // available; completing/releasing a guard or starting a dodge ends the
-    // attack lock immediately.
-    constexpr uint32_t kAttackMaskExpected = 0x20u | 0x40u | 0x80u | 0x4000u;
+    // v18: every confirmed stick hides attacks AND guard for 930 ms. Guard
+    // alone is blocked and neither holding nor releasing it ends the lock.
+    // Guard+movement is still the dodge command and remains the only
+    // early-unlock path (apart from ninpo, which the input hook lets through).
+    constexpr uint32_t kAttackMaskExpected =
+        0x20u | 0x40u | 0x80u | 0x4000u | 0x1000u;
     projectileHitstunReactionAnim = 0x0ABA;
     userInput = 0;
     Sleep(700);
@@ -304,9 +305,10 @@ int main() {
     Check(*(uint16_t*)(chargeRecord) == 0 && *(float*)(chargeRecord + 0x14) == 0.0f,
           "matching stick pair resets charge timer and stage immediately");
     Check(hitstunBlockedInputMask == kAttackMaskExpected,
-          "matching stick pair starts the 656 ms attack lock mask");
-    Check((hitstunBlockedInputMask & (0x10u | 0x1000u)) == 0,
-          "attack lock leaves jump, guard and movement bits untouched");
+          "matching stick pair starts the 930 ms action lock mask");
+    Check((hitstunBlockedInputMask & 0x10u) == 0 &&
+          (hitstunBlockedInputMask & 0x1000u) != 0,
+          "action lock leaves jump available but now blocks guard");
     Check(Pending(obj) == 0x0ABA,
           "matching stick pair queues the 0x0ABA light stagger");
     Check(ctx[0x770] == 0,
@@ -316,16 +318,22 @@ int main() {
     Check(hitstunBlockedInputMask == kAttackMaskExpected && hitstunSuppressChargeInput == 0,
           "releasing Y alone keeps the timed attack lock, not the old release-mask");
 
-    // Holding guard does not bypass the lock; releasing the guard after it
-    // was actually held completes the defensive action and ends the lock.
+    // v18: guard alone is blocked for the whole lock. Pressing or releasing
+    // it no longer ends the lock; only the guard+movement dodge still does.
     userInput = 0x1000;
     PollProjectileHitstun((uintptr_t)base);
     Check(hitstunBlockedInputMask == kAttackMaskExpected,
-          "holding guard alone does not cancel the attack lock");
+          "pressing guard alone is blocked and does not cancel the action lock");
     userInput = 0;
     PollProjectileHitstun((uintptr_t)base);
+    Check(hitstunBlockedInputMask == kAttackMaskExpected,
+          "releasing the blocked guard no longer cancels the action lock");
+    userInput = 0x00081000;
+    PollProjectileHitstun((uintptr_t)base);
     Check(hitstunBlockedInputMask == 0,
-          "completing/releasing guard cancels the attack lock immediately");
+          "guard plus movement dodge still cancels the action lock immediately");
+    userInput = 0;
+    PollProjectileHitstun((uintptr_t)base);
 
     // Ordering 2: the hit-check is consumed first, then the matching effect.
     *(uint16_t*)(chargeRecord) = 2;
@@ -345,13 +353,17 @@ int main() {
           "matching effect after its hit-check also queues the charge-break stagger");
     userInput = 0;
     PollProjectileHitstun((uintptr_t)base);
-    // Let this lock expire (656 ms) before the next independent case.
+    // v18: the lock must outlive the old 656 ms duration and expire at 930 ms.
     Sleep(700);
     PollProjectileHitstun((uintptr_t)base);
-    Check(hitstunBlockedInputMask == 0, "attack lock expires after 656 ms");
+    Check(hitstunBlockedInputMask == kAttackMaskExpected,
+          "action lock remains active past the old 656 ms duration");
+    Sleep(300);
+    PollProjectileHitstun((uintptr_t)base);
+    Check(hitstunBlockedInputMask == 0, "action lock expires after 930 ms");
 
     // v15: after a charge-cancelling stick, holding Y must not auto-restart
-    // the charge when the 656 ms attack lock ends. The Y bit stays hidden
+    // the charge when the 930 ms action lock ends. The Y bit stays hidden
     // until the physical button is released.
     *(uint16_t*)(chargeRecord) = 2;
     *(float*)(chargeRecord + 0x14) = 0.75f;
@@ -370,7 +382,7 @@ int main() {
     Check(*(uint16_t*)(chargeRecord) == 0 && *(float*)(chargeRecord + 0x14) == 0.0f &&
           hitstunSuppressChargeInput == 1,
           "held Y cannot advance charge progress while suppressed");
-    Sleep(700);
+    Sleep(1000);
     PollProjectileHitstun((uintptr_t)base);
     Check(hitstunBlockedInputMask == 0 && hitstunSuppressChargeInput == 1,
           "Y stays suppressed after the attack lock expires until physical release");
@@ -443,6 +455,13 @@ int main() {
     PollProjectileHitstun((uintptr_t)base);
     Check(hitstunBlockedInputMask == kAttackMaskExpected && Pending(obj) == 0x0ABA,
           "first stick in a pair arms the attack lock and queues the charge-break stagger");
+    // Let 500 ms pass, then land the second stick. After another 500 ms the
+    // lock is older than 930 ms from the first hit but only 500 ms from the
+    // second, so it can still be active only if the second hit refreshed it.
+    Sleep(500);
+    PollProjectileHitstun((uintptr_t)base);
+    Check(hitstunBlockedInputMask == kAttackMaskExpected,
+          "the first stick still holds the action lock 500 ms after the hit");
     *(uint16_t*)(obj + 0x9B42) = 0xFFFF;
     ShurikenHitEffect(0x7770);
     Damage((uintptr_t)base, 0x15C3F72, 0xFC2A81);
@@ -453,7 +472,7 @@ int main() {
     Sleep(500);
     PollProjectileHitstun((uintptr_t)base);
     Check(hitstunBlockedInputMask == kAttackMaskExpected,
-          "a second stick refreshes the 656 ms attack lock duration");
+          "a second stick refreshes the 930 ms action lock duration");
     userInput = 0x00081000;
     PollProjectileHitstun((uintptr_t)base);
     Check(hitstunBlockedInputMask == 0, "dodge clears the refreshed lock");

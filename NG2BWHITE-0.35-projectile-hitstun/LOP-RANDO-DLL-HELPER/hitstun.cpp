@@ -30,7 +30,7 @@ volatile LONG hitstunEffectSequence = 0;
 
 // Read by the Input hook on the game thread. While non-zero these raw input
 // bits are removed before the game sees them. The polling thread updates this
-// mask from the 656 ms attack-lock state below.
+// mask from the 930 ms action-lock state below.
 volatile uint32_t hitstunBlockedInputMask = 0;
 }
 
@@ -134,7 +134,7 @@ uintptr_t g_shurikenImpactOwner = 0;
 uintptr_t g_playerRoute1Attacker = 0;
 constexpr uint64_t kShurikenImpactPairWindowMs = 200;
 
-// Post-stick attack ban. XInput-style action bits observed in the live log:
+// Post-stick action ban. XInput-style action bits observed in the live log:
 //   0x20 = shuriken / ninpo modifier, 0x40 = quick attack,
 //   0x80 = strong attack / UT charge, 0x4000 = projectile weapon (RT),
 //   0x1000 = guard (LB, and guard+direction starts a dodge),
@@ -142,14 +142,20 @@ constexpr uint64_t kShurikenImpactPairWindowMs = 200;
 // Ninpo is Y+B (0x80|0x20); the Input hook leaves both through only when the
 // physical raw input contains that pair. Q/E etc. only alter which physical
 // device bit produces these same logical action bits.
-constexpr uint32_t kAttackBlockInputBits = 0x20u | 0x40u | 0x80u | 0x4000u;
+// v18: guard is part of the ban as well. Guard+direction remains the game's
+// dodge command; the post-poll hook lets only that combination's guard bit
+// through, while a guard press without movement stays masked.
+constexpr uint32_t kAttackBlockInputBits =
+    0x20u | 0x40u | 0x80u | 0x4000u | 0x1000u;
 constexpr uint32_t kGuardInputBit = 0x1000u;
 constexpr uint32_t kMoveInputBits = 0x000F0000u;
-constexpr uint64_t kAttackLockDurationMs = 656;
+constexpr uint64_t kAttackLockDurationMs = 930;
 bool g_attackLockActive = false;
 uint64_t g_attackLockStartedMs = 0;
 uint64_t g_attackLockUntilMs = 0;
-bool g_guardHeldDuringAttackLock = false;
+// Diagnostic only: whether raw guard was observed during this lock. Guard no
+// longer creates an early-unlock path in v18.
+bool g_guardSeenDuringAttackLock = false;
 
 constexpr uint16_t kKnownReactionAnims[] = {
     // Values learned from the first live log (all were observed as new
@@ -678,7 +684,7 @@ void EndAttackLock(uint64_t nowMs, const char* reason) {
         static_cast<unsigned long long>(nowMs - g_attackLockStartedMs);
     g_attackLockActive = false;
     g_attackLockUntilMs = 0;
-    g_guardHeldDuringAttackLock = false;
+    g_guardSeenDuringAttackLock = false;
     SetBlockedInputMask(0);
     HitstunLog(
         "[%llu] hitstun: ATTACK LOCK ended reason=%s elapsed=%llu ms",
@@ -690,21 +696,22 @@ void StartAttackLock(uint64_t nowMs) {
     g_attackLockActive = true;
     g_attackLockStartedMs = nowMs;
     g_attackLockUntilMs = nowMs + kAttackLockDurationMs;
-    g_guardHeldDuringAttackLock = (rawInput & kGuardInputBit) != 0;
+    g_guardSeenDuringAttackLock = (rawInput & kGuardInputBit) != 0;
     SetBlockedInputMask(kAttackBlockInputBits);
     HitstunLog(
         "[%llu] hitstun: ATTACK LOCK started duration=%llu ms "
-        "blockedMask=0x%08X rawInput=0x%08X guardHeld=%d resetReason=none",
+        "blockedMask=0x%08X rawInput=0x%08X guardSeen=%d resetReason=none",
         nowMs, static_cast<unsigned long long>(kAttackLockDurationMs),
         kAttackBlockInputBits, rawInput,
-        g_guardHeldDuringAttackLock ? 1 : 0);
+        g_guardSeenDuringAttackLock ? 1 : 0);
 }
 
-// Keep the attack lock current and let the two allowed defensive actions end
-// it early. Guard (0x1000) plus movement (0x000F0000) is the game's dodge
-// command. A guard press only counts as a completed guard action once the
-// guard button is actually released; merely holding it does not let an attack
-// bypass the lock. Ninpo (Y+B) is allowed by the Input hook instead.
+// Keep the action lock current. v18: guard alone is now blocked and neither
+// holding nor releasing guard ends the lock early. Guard (0x1000) plus
+// movement (0x000F0000) is still the game's dodge command: that combination
+// remains the sole early-unlock path, and the post-poll input hook releases
+// its guard bit so the dodge can start. Ninpo (Y+B) is allowed by the Input
+// hook as before.
 void RefreshAttackLock(uint64_t nowMs) {
     if (!g_attackLockActive) {
         if (hitstunBlockedInputMask != 0) SetBlockedInputMask(0);
@@ -720,21 +727,17 @@ void RefreshAttackLock(uint64_t nowMs) {
         return;
     }
     if (guardDown) {
-        g_guardHeldDuringAttackLock = true;
-    }
-    if (g_guardHeldDuringAttackLock && !guardDown) {
-        EndAttackLock(nowMs, "guard action released/completed");
-        return;
+        g_guardSeenDuringAttackLock = true;
     }
     if (nowMs - g_attackLockStartedMs >= kAttackLockDurationMs) {
-        EndAttackLock(nowMs, "656 ms elapsed");
+        EndAttackLock(nowMs, "930 ms elapsed");
         return;
     }
     SetBlockedInputMask(kAttackBlockInputBits);
 }
 
 // A confirmed EFF_EX_SYURI_HIT + immediate route-1 player hit from the same
-// attacker slot. Every stick starts (or refreshes) the 656 ms attack ban.
+// attacker slot. Every stick starts (or refreshes) the 930 ms action ban.
 // If the player was charging, also clear the charge record at this same stick
 // moment and queue the light stagger reaction 0x0ABA. The attack ban itself
 // hides Y/X/shuriken/projectile bits in the Input hook, so holding Y cannot
@@ -784,15 +787,15 @@ void HandlePairedShurikenStick(uintptr_t base, uint64_t nowMs) {
         base, "explosive shuriken stuck (EX_SYURI_HIT impact + player hit-check)", true);
     // Keep the held strong-attack/Y bit hidden until the physical release as
     // well, otherwise a still-held Y would restart charging as soon as the
-    // 656 ms attack lock expires. This is the original charge-cancel lock,
+    // 930 ms action lock expires. This is the original charge-cancel lock,
     // now actually enforced by the post-device-poll input hook.
     g_chargeCancelUntilRelease = true;
     g_chargeCancelStartedMs = nowMs;
     g_chargeMaintenanceResets = 0;
     InterlockedExchange(&hitstunSuppressChargeInput, 1);
     HitstunLog(
-        "[%llu] hitstun: SHURIKEN STICK interrupted charge; attack inputs "
-        "blocked for %llu ms (dodge/guard/ninpo allowed, explosion not required)",
+        "[%llu] hitstun: SHURIKEN STICK interrupted charge; action inputs "
+        "blocked for %llu ms (dodge/ninpo allowed, guard blocked, explosion not required)",
         nowMs, static_cast<unsigned long long>(kAttackLockDurationMs));
 
     // v17: the v16 live log proved that merely clearing charge progress is
@@ -870,14 +873,14 @@ void LogInputAndAnimationChanges() {
             HitstunLog(
                 "[%llu] hitstun: charge timer=%.3f threshold1=%.3f threshold2=%.3f "
                 "stage=%u rawInput=0x%08X gameInput=0x%08X locked=%d masked=%ld "
-                "resets=%u attackLock=%d remainMs=%llu blockMask=0x%08X guardHeld=%d",
+                "resets=%u attackLock=%d remainMs=%llu blockMask=0x%08X guardSeen=%d",
                 nowMs, charge.timer, charge.threshold1, charge.threshold2,
                 static_cast<unsigned>(charge.stage), input,
                 hitstunGameInputAfterMask,
                 g_chargeCancelUntilRelease ? 1 : 0,
                 hitstunSuppressChargeInput, g_chargeMaintenanceResets,
                 g_attackLockActive ? 1 : 0, remaining,
-                hitstunBlockedInputMask, g_guardHeldDuringAttackLock ? 1 : 0);
+                hitstunBlockedInputMask, g_guardSeenDuringAttackLock ? 1 : 0);
             g_lastChargeLogMs = nowMs;
         }
     }

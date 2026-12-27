@@ -209,7 +209,7 @@ __attribute__((naked)) void InjectInput() {
 // its write to +0x48 is overwritten by that poll. Masking there therefore
 // only changed our log value, not the input the game actually consumed.
 // Here +0x48 is the final raw input for this frame. We snapshot it to
-// userInput, remove blocked attack bits, write the masked value back to
+// userInput, remove blocked action bits, write the masked value back to
 // +0x48, and reproduce the original +0x4B/+0x98 bookkeeping before jumping
 // to +0xB84303 (the normal state-machine continuation).
 __attribute__((naked)) void InjectInputPostMask() {
@@ -219,7 +219,7 @@ __attribute__((naked)) void InjectInputPostMask() {
         // v15: if a stick cancelled an active charge, keep the strong-attack
         // / Y bit hidden from the game until the physical button is released.
         // This prevents a held Y from automatically resuming charge after the
-        // 656 ms attack lock expires. Applied here (after the device poll!) so
+        // 930 ms action lock expires. Applied here (after the device poll!) so
         // the game really receives the masked value.
         "cmp dword ptr [rip + hitstunSuppressChargeInput], 0;"
         "je hitstunPostInputNoChargeMask;"
@@ -231,10 +231,10 @@ __attribute__((naked)) void InjectInputPostMask() {
         "mov dword ptr [rip + hitstunSuppressChargeInput], 0;"
         "hitstunPostInputNoChargeMask:"
         "mov dword ptr [rdi + 0x48], eax;"
-        // v13 post-stick attack lock. Leave guard/movement/jump feedback
-        // intact. Ninpo is Y+B (0x80|0x20): when both raw bits are held,
-        // keep both so ninpo can fire, but still block X (0x40) and RT
-        // projectile (0x4000).
+        // v18 post-stick action lock. Movement and jump stay available; guard
+        // is blocked together with X/Y/B/RT. Ninpo is Y+B (0x80|0x20): when
+        // both raw bits are held keep both so ninpo can fire, but the guard
+        // bit stays blocked unless this is a dodge command.
         "mov r8d, dword ptr [rip + hitstunBlockedInputMask];"
         "test r8d, r8d;"
         "jz hitstunPostInputNoMask;"
@@ -244,6 +244,20 @@ __attribute__((naked)) void InjectInputPostMask() {
         "jne hitstunPostInputApplyMask;"
         "and r8d, 0xFFFFFF5F;"
         "hitstunPostInputApplyMask:"
+        // v18: guard alone is blocked, but guard + any direction is the
+        // game's dodge command and must still be possible. When the physical
+        // raw frame contains both 0x1000 and a movement bit, remove only the
+        // guard bit from the block mask so the game receives the dodge
+        // combination. The polling thread sees the same raw pair and ends
+        // the whole action lock immediately. A raw guard without movement
+        // stays masked; X/Y/B/RT remain masked on this dodge frame too.
+        "mov r9d, dword ptr [rip + userInput];"
+        "test r9d, 0x1000;"
+        "jz hitstunPostInputNoDodgeGuard;"
+        "test r9d, 0x000F0000;"
+        "jz hitstunPostInputNoDodgeGuard;"
+        "and r8d, 0xFFFFEFFF;"
+        "hitstunPostInputNoDodgeGuard:"
         "not r8d;"
         "and eax, r8d;"
         "mov dword ptr [rdi + 0x48], eax;"
